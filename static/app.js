@@ -202,26 +202,35 @@
     return fmtBytes(bps) + "/s (" + mbps.toFixed(mbps < 10 ? 1 : 0) + " Mbps)";
   }
 
+  const SESSION_TTL_MS = 15 * 60 * 1000;
+
   function saveSession() {
     if (!roomId || !peerToken) return;
     try {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+      localStorage.setItem(SESSION_KEY, JSON.stringify({
         roomId,
         mode,
         peerToken,
         key: urlKeyBytes ? toB64Url(urlKeyBytes) : null,
+        savedAt: Date.now(),
       }));
     } catch (_) {}
   }
 
   function clearSession() {
-    try { sessionStorage.removeItem(SESSION_KEY); } catch (_) {}
+    try { localStorage.removeItem(SESSION_KEY); } catch (_) {}
   }
 
   function loadSession() {
     try {
-      const raw = sessionStorage.getItem(SESSION_KEY);
-      return raw ? JSON.parse(raw) : null;
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || !data.savedAt || (Date.now() - data.savedAt) > SESSION_TTL_MS) {
+        localStorage.removeItem(SESSION_KEY);
+        return null;
+      }
+      return data;
     } catch (_) {
       return null;
     }
@@ -863,6 +872,10 @@
     if (msg.type === "error") {
       if (msg.code === "tier2_stalled" && activeSend) {
         activeSend.aborted = true;
+      }
+      if (msg.code === "not_found" || msg.code === "occupied") {
+        clearSession();
+        peerToken = null;
       }
       setPill("Error", "pill-err");
       setStatus(msg.message || "Connection error", "err");
