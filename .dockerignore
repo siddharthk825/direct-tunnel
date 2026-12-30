@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+.git/
+*.zip
+*.part
+*.part.meta

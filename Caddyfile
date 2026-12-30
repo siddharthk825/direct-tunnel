@@ -1,0 +1,37 @@
+# Replace tunnel.yourdomain.com with your domain pointed at your VM.
+# Caddy handles automatic Let's Encrypt HTTPS with zero browser warning screen.
+
+{
+	servers {
+		timeouts {
+			read_header 10s
+		}
+	}
+}
+
+tunnel.yourdomain.com {
+	# Uphold "Zero Storage": discard HTTP access logs so room IDs are never written to disk.
+	log {
+		output discard
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+	}
+
+	request_body {
+		max_size 16KB
+	}
+
+	reverse_proxy 127.0.0.1:8000 {
+		# Disable response buffering for zero-storage streaming downloads.
+		flush_interval -1
+	}
+}

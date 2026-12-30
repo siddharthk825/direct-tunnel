@@ -1,0 +1,19 @@
+# Render Blueprint — 1-click Free Web Service deploy (NO credit card required).
+# Note: Render Free (Hobby) includes 5 GB/month outbound bandwidth and sleeps after 15m idle.
+# WebRTC P2P transfers bypass Render directly and use 0 GB of Render bandwidth!
+
+services:
+  - type: web
+    name: direct-tunnel
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: WEB_CONCURRENCY
+        value: "1"
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      - key: TUNNEL_INSECURE_LAN
+        value: "0"
