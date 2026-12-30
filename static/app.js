@@ -5,7 +5,11 @@
   const FLAG_DATA = 0x01;
   const FLAG_FINAL = 0x02;
   const FLAG_COMPRESSED = 0x04;
+  const FLAG_ENCRYPTED = 0x08;
   const HEADER_BYTES = 5; // [1B flags][4B uint32 BE chunk_index]
+  const WS_CHUNK_SIZE = 960 * 1024; // 960 KB (just under 1 MB WS limit — halves Render CPU overhead!)
+  const RTC_FALLBACK_MS = 8000;     // Give Jio/Airtel mobile CGNAT/IPv6 enough time to punch P2P!
+  const SESSION_KEY = "direct_tunnel_session_v2";
 
   const BASE32_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
   const SAS_EMOJIS = [
@@ -191,10 +195,57 @@
     }
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && transferBusy && !wakeLock) {
-      requestWakeLock();
+  let userClosedRoom = false;
+
+  function fmtSpeed(bps) {
+    const mbps = (bps * 8) / 1000000;
+    return fmtBytes(bps) + "/s (" + mbps.toFixed(mbps < 10 ? 1 : 0) + " Mbps)";
+  }
+
+  function saveSession() {
+    if (!roomId || !peerToken) return;
+    try {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+        roomId,
+        mode,
+        peerToken,
+        key: urlKeyBytes ? toB64Url(urlKeyBytes) : null,
+      }));
+    } catch (_) {}
+  }
+
+  function clearSession() {
+    try { sessionStorage.removeItem(SESSION_KEY); } catch (_) {}
+  }
+
+  function loadSession() {
+    try {
+      const raw = sessionStorage.getItem(SESSION_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
     }
+  }
+
+  function triggerReconnectIfNeeded() {
+    if (userClosedRoom || !roomId || !peerToken) return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      clearTimeout(reconnectTimer);
+      connectRoom(mode === "send" ? "create" : "join", true);
+    } else if (ws.readyState === WebSocket.OPEN) {
+      try { ws.send('{"type":"ping"}'); } catch (_) {}
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (transferBusy && !wakeLock) requestWakeLock();
+      triggerReconnectIfNeeded();
+    }
+  });
+
+  window.addEventListener("online", () => {
+    triggerReconnectIfNeeded();
   });
 
   window.addEventListener("beforeunload", (e) => {
@@ -388,11 +439,12 @@
   }
 
   async function packFrame(flags, chunkIndex, payloadBytes, transferIdBytes, totalSize, encrypt) {
+    const finalFlags = encrypt ? (flags | FLAG_ENCRYPTED) : (flags & ~FLAG_ENCRYPTED);
     const body = encrypt
-      ? await encryptChunk(payloadBytes, transferIdBytes, chunkIndex, flags, totalSize)
+      ? await encryptChunk(payloadBytes, transferIdBytes, chunkIndex, finalFlags, totalSize)
       : payloadBytes;
     const frame = new Uint8Array(HEADER_BYTES + body.byteLength);
-    frame[0] = flags;
+    frame[0] = finalFlags;
     new DataView(frame.buffer).setUint32(1, chunkIndex >>> 0, false);
     frame.set(body, HEADER_BYTES);
     return frame;
@@ -531,12 +583,24 @@
       clearInterval(pingTimer);
       ws = null;
 
-      // Retry gracefully during Render Free cold start (~30–60s) before auth completes
-      if (!authCompleted && ev.code === 1006 && connectAttempts < 6) {
+      // Auto-reconnect both on Render cold start AND after tab-switch / network blips!
+      const shouldRetry = !userClosedRoom && ev.code !== 1000 && ev.code !== 1008;
+      if (shouldRetry && connectAttempts < 12) {
         connectAttempts++;
-        const delay = Math.min(10000, 1500 * connectAttempts);
-        setPill("Waking server…", "pill-wait");
-        setStatus("Server is waking up — retrying in " + Math.round(delay / 1000) + "s (" + connectAttempts + "/6)…");
+        const delay = Math.min(8000, 1000 * connectAttempts);
+        if (activeSend) {
+          activeSend.pausedByDisconnect = true;
+          if (!activeSend.disconnectPauseStart) activeSend.disconnectPauseStart = Date.now();
+        }
+        if (activeRecv && !activeRecv.disconnectPauseStart) {
+          activeRecv.disconnectPauseStart = Date.now();
+        }
+        setPill(authCompleted ? "Reconnecting…" : "Waking server…", "pill-wait");
+        setStatus(
+          authCompleted
+            ? "Connection paused — reconnecting in " + Math.round(delay / 1000) + "s (progress saved)…"
+            : "Server is waking up — retrying in " + Math.round(delay / 1000) + "s…"
+        );
         reconnectTimer = setTimeout(() => connectRoom(action, true), delay);
         return;
       }
@@ -544,12 +608,15 @@
       const rtcAlive = transport === "webrtc" && dcData && dcData.readyState === "open";
       if (!rtcAlive) {
         peerOnline = false;
-        abortActiveSend("Connection closed.");
-        abortReceiving(ev.reason || "Connection closed.");
-        if (pendingManifest) {
-          pendingManifest = null;
-          el.approveCard.classList.add("hidden");
-          el.recvWaiting.classList.remove("hidden");
+        if (ev.code === 1000 || ev.code === 1008) {
+          clearSession();
+          abortActiveSend(ev.reason || "Room closed.");
+          abortReceiving(ev.reason || "Room closed.");
+          if (pendingManifest) {
+            pendingManifest = null;
+            el.approveCard.classList.add("hidden");
+            el.recvWaiting.classList.remove("hidden");
+          }
         }
         lockConnectionControls(false);
         el.connectBtn.textContent = mode === "send" ? "Create" : "Join";
@@ -558,7 +625,7 @@
           setStatus(ev.reason || "Room closed.");
         } else {
           setPill("Disconnected", "pill-err");
-          if (!el.statusLine.textContent) setStatus("Connection lost.", "err");
+          if (!el.statusLine.textContent) setStatus("Connection lost — tap Connect to resume.", "err");
         }
       }
     };
@@ -652,9 +719,12 @@
 
   function createPeerConnection() {
     const conn = new RTCPeerConnection({
+      iceCandidatePoolSize: 4,
       iceServers: [
         { urls: "stun:stun.l.google.com:19302" },
+        { urls: "stun:stun1.l.google.com:19302" },
         { urls: "stun:stun.cloudflare.com:3478" },
+        { urls: "stun:global.stun.twilio.com:3478" },
       ],
     });
     conn.onicecandidate = (e) => {
@@ -674,7 +744,7 @@
           if (conn.iceConnectionState === "disconnected" && transport !== "ws") {
             activateWsRelayFallback(true);
           }
-        }, 2500);
+        }, 3500);
       }
     };
     return conn;
@@ -708,7 +778,7 @@
       return;
     }
     rtcStarted = true;
-    setPill("Negotiating P2P…", "pill-wait");
+    setPill("Connecting P2P…", "pill-wait");
     pc = createPeerConnection();
     // Default ordered:true until receiver explicitly advertises random-access support!
     dcCtrl = pc.createDataChannel("ctrl", { ordered: true });
@@ -729,7 +799,7 @@
 
     rtcFallbackTimer = setTimeout(() => {
       if (transport === "none") activateWsRelayFallback(true);
-    }, 3500);
+    }, RTC_FALLBACK_MS);
 
     try {
       const offer = await pc.createOffer();
@@ -774,7 +844,7 @@
     };
     rtcFallbackTimer = setTimeout(() => {
       if (transport === "none") activateWsRelayFallback(false);
-    }, 4500);
+    }, RTC_FALLBACK_MS + 1500);
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
       remoteDescSet = true;
@@ -804,14 +874,29 @@
       connectAttempts = 0;
       peerToken = msg.peer_token;
       peerOnline = Boolean(msg.peer_online);
+      saveSession();
       el.connectBtn.textContent = "Connected";
       el.shareActions.classList.remove("hidden");
       el.shareSummary.textContent = "Room: " + roomId;
       await initKeyExchange();
       if (peerOnline) {
-        setPill("Paired", "pill-wait");
-        if (mode === "send" && (keyReady || !hasCrypto)) {
-          tryStartWebRTC();
+        if (activeRecv && mode === "receiver") {
+          setPill(transport === "webrtc" ? "Connected • P2P Direct" : "Connected • Relay", "pill-ready");
+          if (activeRecv.disconnectPauseStart) {
+            activeRecv.pausedMs += Date.now() - activeRecv.disconnectPauseStart;
+            activeRecv.disconnectPauseStart = 0;
+          }
+          sendResumeAck();
+          setStatus("Reconnected — resuming transfer…", "ok");
+        } else if (activeSend && mode === "send") {
+          setPill(transport === "webrtc" ? "Connected • P2P Direct" : "Connected • Relay", "pill-ready");
+          setStatus("Reconnected — waiting for resume position…");
+        } else {
+          setPill("Paired", "pill-wait");
+          if (mode === "send" && (keyReady || !hasCrypto)) {
+            if (transport === "none") tryStartWebRTC();
+            else processSendQueue();
+          }
         }
       } else {
         setPill("Waiting for peer", "pill-wait");
@@ -822,6 +907,21 @@
 
     if (msg.type === "peer_joined") {
       peerOnline = true;
+      if (activeRecv && mode === "receiver") {
+        setPill(transport === "webrtc" ? "Connected • P2P Direct" : "Connected • Relay", "pill-ready");
+        if (activeRecv.disconnectPauseStart) {
+          activeRecv.pausedMs += Date.now() - activeRecv.disconnectPauseStart;
+          activeRecv.disconnectPauseStart = 0;
+        }
+        sendResumeAck();
+        setStatus("Peer returned — resuming transfer…", "ok");
+        return;
+      }
+      if (activeSend && mode === "send") {
+        setPill(transport === "webrtc" ? "Connected • P2P Direct" : "Connected • Relay", "pill-ready");
+        setStatus("Peer returned — resuming from exact byte…");
+        return;
+      }
       setPill("Peer joined", "pill-wait");
       if (hasCrypto && !keyReady) {
         await initKeyExchange();
@@ -834,9 +934,30 @@
 
     if (msg.type === "peer_offline") {
       peerOnline = false;
-      setPill("Peer offline", "pill-warn");
-      setStatus("Other device disconnected.");
-      if (activeSend) activeSend.aborted = true;
+      setPill("Peer away", "pill-warn");
+      if (activeSend) {
+        activeSend.pausedByDisconnect = true;
+        if (!activeSend.disconnectPauseStart) activeSend.disconnectPauseStart = Date.now();
+        setStatus("Other device switched apps — paused safely, auto-resumes on return.");
+      } else if (activeRecv) {
+        if (!activeRecv.disconnectPauseStart) activeRecv.disconnectPauseStart = Date.now();
+        setStatus("Sender switched apps — waiting to auto-resume…");
+      } else {
+        setStatus("Other device temporarily away — room stays open for 5 min.");
+      }
+      return;
+    }
+
+    if (msg.type === "resume_ack" && mode === "send" && activeSend) {
+      if (msg.transferId === activeSend.transferId && Number.isInteger(msg.nextChunkIndex) && msg.nextChunkIndex >= 0) {
+        activeSend.resumeFromChunk = msg.nextChunkIndex;
+        if (activeSend.disconnectPauseStart) {
+          activeSend.pausedMs += Date.now() - activeSend.disconnectPauseStart;
+          activeSend.disconnectPauseStart = 0;
+        }
+        activeSend.pausedByDisconnect = false;
+        setStatus("Resumed seamlessly from chunk #" + msg.nextChunkIndex + "!", "ok");
+      }
       return;
     }
 
@@ -1032,7 +1153,7 @@
   });
 
   async function waitWhilePaused(ctx) {
-    while ((ctx.pausedBySelf || ctx.pausedByPeer) && !ctx.aborted) {
+    while ((ctx.pausedBySelf || ctx.pausedByPeer || ctx.pausedByDisconnect) && !ctx.aborted) {
       await new Promise((r) => setTimeout(r, 120));
     }
   }
@@ -1045,7 +1166,7 @@
   async function waitSendBuffer(ctx, targetBytes) {
     if (transport === "webrtc" && dcData) {
       const limit = targetBytes === 0 ? 0 : (isMobile ? 2 * 1024 * 1024 : 4 * 1024 * 1024);
-      while (dcData && dcData.readyState === "open" && dcData.bufferedAmount > limit && !ctx.aborted) {
+      while (dcData && dcData.readyState === "open" && dcData.bufferedAmount > limit && !ctx.aborted && !ctx.pausedByDisconnect) {
         await new Promise((resolve) => {
           const done = () => {
             if (dcData) dcData.removeEventListener("bufferedamountlow", done);
@@ -1058,7 +1179,7 @@
       }
     } else if (ws) {
       const limit = targetBytes === 0 ? 0 : 4 * 1024 * 1024;
-      while (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > limit && !ctx.aborted) {
+      while (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount > limit && !ctx.aborted && !ctx.pausedByDisconnect) {
         await new Promise((r) => setTimeout(r, 10));
       }
     }
@@ -1093,9 +1214,10 @@
     if (window.crypto) crypto.getRandomValues(transferIdBytes);
     const transferId = toB64Url(transferIdBytes);
     const wantCompress = await probeCompressible(file);
+    const rtcMax = (pc && pc.sctp && pc.sctp.maxMessageSize) || 64 * 1024;
     const chunkSize = transport === "webrtc"
-      ? Math.max(16 * 1024, Math.min(64 * 1024, (pc && pc.sctp && pc.sctp.maxMessageSize) || 64 * 1024) - 64)
-      : 512 * 1024;
+      ? Math.max(16 * 1024, Math.min(128 * 1024, rtcMax) - 64)
+      : WS_CHUNK_SIZE;
 
     const manifestPayload = {
       name: file.name,
@@ -1115,6 +1237,9 @@
       canDecompress: false,
       pausedBySelf: false,
       pausedByPeer: false,
+      pausedByDisconnect: false,
+      disconnectPauseStart: 0,
+      resumeFromChunk: null,
       pauseStart: 0,
       selfPauseStart: 0,
       pausedMs: 0,
@@ -1147,7 +1272,8 @@
 
       const useTier2 = ctx.useTier2;
       const doCompress = wantCompress && !useTier2 && ctx.canDecompress;
-      const useEncrypt = hasCrypto && !useTier2;
+      // Skip double AES-GCM on WebRTC (already DTLS-encrypted!); always encrypt WS Relay!
+      const useEncrypt = hasCrypto && !useTier2 && transport === "ws";
       el.sendFileName.textContent = file.name + (doCompress ? " (auto-compressed)" : "");
 
       const startedAt = Date.now();
@@ -1218,30 +1344,55 @@
         }
         updateSendProgress(ctx, 0, 0, startedAt);
       } else {
-        // Double-buffered read-ahead pipelining for max SSD -> wire throughput
+        // Double-buffered read-ahead pipelining + seamless chunk resume after tab switch!
         let offset = 0;
         let nextRead = file.slice(0, Math.min(chunkSize, file.size)).arrayBuffer();
         while (offset < file.size) {
           await waitWhilePaused(ctx);
           if (ctx.aborted) throw new Error("Transfer cancelled");
+
+          if (ctx.resumeFromChunk !== null) {
+            chunkIndex = ctx.resumeFromChunk;
+            ctx.resumeFromChunk = null;
+            offset = Math.min(file.size, chunkIndex * chunkSize);
+            chunkDigests.length = Math.min(chunkDigests.length, chunkIndex);
+            if (offset >= file.size) break;
+            nextRead = file.slice(offset, Math.min(offset + chunkSize, file.size)).arrayBuffer();
+          }
+
           const piece = new Uint8Array(await nextRead);
+          const curOffset = offset;
           offset += piece.byteLength;
           if (offset < file.size) {
             nextRead = file.slice(offset, Math.min(offset + chunkSize, file.size)).arrayBuffer();
           }
           const isFinal = offset >= file.size;
 
-          if (useTier2) {
-            await waitSendBuffer(ctx, 1);
-            if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error("Relay disconnected");
-            ws.send(piece.buffer);
-          } else {
-            const flags = FLAG_DATA | (isFinal ? FLAG_FINAL : 0);
-            if (hasCrypto) chunkDigests.push(await sha256Bytes(piece));
-            const frame = await packFrame(flags, chunkIndex, piece, transferIdBytes, file.size, useEncrypt);
-            await waitSendBuffer(ctx, 1);
-            await sendBinary(ctx, frame.buffer);
+          try {
+            if (useTier2) {
+              await waitSendBuffer(ctx, 1);
+              if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error("Relay reconnecting");
+              ws.send(piece.buffer);
+            } else {
+              const flags = FLAG_DATA | (isFinal ? FLAG_FINAL : 0);
+              const encNow = hasCrypto && !useTier2 && transport === "ws";
+              if (hasCrypto && chunkDigests.length <= chunkIndex) {
+                chunkDigests[chunkIndex] = await sha256Bytes(piece);
+              }
+              const frame = await packFrame(flags, chunkIndex, piece, transferIdBytes, file.size, encNow);
+              await waitSendBuffer(ctx, 1);
+              await sendBinary(ctx, frame.buffer);
+            }
+          } catch (_sendErr) {
+            // Transient drop (e.g. phone switched to WhatsApp): pause & rewind instead of aborting!
+            if (ctx.aborted || useTier2) throw _sendErr;
+            offset = curOffset;
+            ctx.pausedByDisconnect = true;
+            if (!ctx.disconnectPauseStart) ctx.disconnectPauseStart = Date.now();
+            nextRead = file.slice(offset, Math.min(offset + chunkSize, file.size)).arrayBuffer();
+            continue;
           }
+
           chunkIndex++;
           sentRaw = offset;
           updateSendProgress(ctx, sentRaw, file.size, startedAt);
@@ -1261,7 +1412,7 @@
         sendCtrl({ type: "done", transferId, chunks: chunkIndex });
       }
 
-      addCompletedRow(file.name, file.size, useTier2 ? "Sent" : "Sent", null);
+      addCompletedRow(file.name, file.size, "Sent", null);
       setStatus("Sent " + file.name, "ok");
       setTabProgress(100, 0);
       playChime();
@@ -1285,7 +1436,7 @@
     const speed = sent / (activeMs / 1000);
     const pct = total === 0 ? 100 : Math.min(100, (sent / total) * 100);
     el.sendProgressFill.style.width = pct + "%";
-    el.sendFileMeta.textContent = pct.toFixed(1) + "% • " + fmtBytes(sent) + " / " + fmtBytes(total) + " • " + fmtBytes(speed) + "/s • " + fmtEta((total - sent) / speed);
+    el.sendFileMeta.textContent = pct.toFixed(1) + "% • " + fmtBytes(sent) + " / " + fmtBytes(total) + " • " + fmtSpeed(speed) + " • " + fmtEta((total - sent) / speed);
     setTabProgress(pct, speed);
   }
 
@@ -1443,6 +1594,19 @@
     pendingManifest = null;
   }
 
+  function sendResumeAck() {
+    if (!activeRecv) return;
+    let nextIdx = 0;
+    while (activeRecv.seenChunks.has(nextIdx)) {
+      nextIdx++;
+    }
+    sendCtrl({
+      type: "resume_ack",
+      transferId: activeRecv.meta.transferId,
+      nextChunkIndex: nextIdx,
+    });
+  }
+
   async function abortReceiving(reason) {
     const r = activeRecv;
     activeRecv = null;
@@ -1467,9 +1631,10 @@
     const flags = frame[0];
     const chunkIndex = new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(1, false);
     const body = frame.subarray(HEADER_BYTES);
+    const frameEncrypted = (flags & FLAG_ENCRYPTED) !== 0;
 
     let plain;
-    if (hasCrypto) {
+    if (hasCrypto && frameEncrypted) {
       if (!aesKey) {
         await abortReceiving("Missing encryption key.");
         return;
@@ -1480,6 +1645,10 @@
         await abortReceiving("Security check failed — chunk tampered or out of sync.");
         return;
       }
+    } else if (hasCrypto && transport !== "webrtc") {
+      // Never accept unencrypted frames over the WS relay when HTTPS/E2EE is active!
+      await abortReceiving("Rejected unencrypted frame over relay.");
+      return;
     } else {
       plain = body;
     }
@@ -1504,8 +1673,8 @@
     const pct = isComp ? Math.min(99, (r.receivedBytes / Math.max(1, r.meta.size)) * 100) : (r.meta.size === 0 ? 100 : Math.min(100, (r.receivedBytes / r.meta.size) * 100));
     el.recvProgressFill.style.width = pct + "%";
     el.recvFileMeta.textContent = isComp
-      ? fmtBytes(r.receivedBytes) + " received (compressed) • " + fmtBytes(speed) + "/s"
-      : pct.toFixed(1) + "% • " + fmtBytes(r.receivedBytes) + " / " + fmtBytes(r.meta.size) + " • " + fmtBytes(speed) + "/s • " + fmtEta((r.meta.size - r.receivedBytes) / speed);
+      ? fmtBytes(r.receivedBytes) + " received (compressed) • " + fmtSpeed(speed)
+      : pct.toFixed(1) + "% • " + fmtBytes(r.receivedBytes) + " / " + fmtBytes(r.meta.size) + " • " + fmtSpeed(speed) + " • " + fmtEta((r.meta.size - r.receivedBytes) / speed);
     setTabProgress(pct, speed);
 
     if ((flags & FLAG_FINAL) !== 0) {
@@ -1624,6 +1793,8 @@
   });
 
   el.newRoomBtn.addEventListener("click", () => {
+    userClosedRoom = true;
+    clearSession();
     window.location.href = "/";
   });
 
@@ -1652,9 +1823,38 @@
     }
 
     if (qRoom) {
-      setMode("receiver");
+      const saved = loadSession();
+      if (saved && saved.roomId === normalizeRoomId(qRoom)) {
+        peerToken = saved.peerToken;
+        setMode(saved.mode === "send" ? "send" : "receiver");
+        if (!urlKeyBytes && saved.key) {
+          try {
+            const parsed = fromB64Url(saved.key);
+            if (parsed.byteLength === 32) urlKeyBytes = parsed;
+          } catch (_) {}
+        }
+      } else {
+        setMode("receiver");
+      }
       el.roomInput.value = qRoom;
-      connectRoom("join");
+      connectRoom(mode === "send" ? "create" : "join");
+      return;
+    }
+
+    // Restore active session after an accidental mobile tab reload!
+    const saved = loadSession();
+    if (saved && saved.roomId && saved.peerToken) {
+      roomId = saved.roomId;
+      peerToken = saved.peerToken;
+      setMode(saved.mode === "send" ? "send" : "receiver");
+      el.roomInput.value = saved.roomId;
+      if (!urlKeyBytes && saved.key) {
+        try {
+          const parsed = fromB64Url(saved.key);
+          if (parsed.byteLength === 32) urlKeyBytes = parsed;
+        } catch (_) {}
+      }
+      connectRoom(mode === "send" ? "create" : "join", true);
     }
   }
 

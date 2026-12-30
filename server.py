@@ -41,6 +41,7 @@ TIER2_TOKEN_TTL_SEC = 60.0               # Unfetched download token expires in 6
 TIER2_FIRST_CHUNK_TIMEOUT_SEC = 60.0
 AUTH_TIMEOUT_SEC = 5.0
 UNPAIRED_TTL_SEC = 300.0                 # 5 min unpaired room expiry
+DISCONNECT_GRACE_SEC = 300.0             # 5 min grace period for tab-switch/background resume
 IDLE_TTL_SEC = 900.0                     # 15 min idle/paused room expiry
 MAX_FAILED_JOINS = 5                     # Burn unpaired room after 5 bad attempts
 QUEUE_MAX_ITEMS = 2                      # ~2 MB RAM max per active Tier 2 stream
@@ -169,6 +170,7 @@ class Room:
         self.last_activity = self.created_at
         self.failed_joins = 0
         self.paired = False
+        self.both_disconnected_at: Optional[float] = None
 
         # Bounded RAM-only queue for Tier 2 Native HTTP Streaming Download
         self.http_queue: Optional[asyncio.Queue] = None
@@ -194,6 +196,8 @@ class Room:
 
     def is_expired(self, now: float) -> bool:
         if not self.paired and (now - self.created_at) > UNPAIRED_TTL_SEC:
+            return True
+        if self.both_disconnected_at is not None and (now - self.both_disconnected_at) > DISCONNECT_GRACE_SEC:
             return True
         if (now - self.last_activity) > IDLE_TTL_SEC:
             return True
@@ -642,6 +646,7 @@ def create_app(allow_insecure_lan: Optional[bool] = None) -> FastAPI:
                         room.sender_ws = ws
                     else:
                         room.receiver_ws = ws
+                    room.both_disconnected_at = None
                     room.touch()
                     both_online = room.sender_ws is not None and room.receiver_ws is not None
                     notify_peer_ws = room.receiver_ws if role == "sender" else room.sender_ws
@@ -776,7 +781,10 @@ def create_app(allow_insecure_lan: Optional[bool] = None) -> FastAPI:
                         and room.receiver_ws is None
                         and not room.http_active
                     ):
-                        del state.rooms[rh]
+                        if room.paired:
+                            room.both_disconnected_at = time.monotonic()
+                        else:
+                            del state.rooms[rh]
                 if other_ws is not None:
                     await state.safe_send_text(other_ws, json.dumps({"type": "peer_offline", "role": role}))
 
