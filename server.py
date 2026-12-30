@@ -376,6 +376,13 @@ def create_app(allow_insecure_lan: Optional[bool] = None) -> FastAPI:
         )
         return Response(content=xml, media_type="application/xml")
 
+    @app.get("/google0c679ed91f248464.html")
+    async def google_verification():
+        return Response(
+            content="google-site-verification: google0c679ed91f248464.html",
+            media_type="text/html",
+        )
+
     @app.get("/api/config")
     async def config():
         return {"insecure_lan_allowed": state.allow_insecure_lan}
